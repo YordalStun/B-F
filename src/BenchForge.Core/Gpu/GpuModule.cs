@@ -42,13 +42,28 @@ public sealed class GpuModule : ITestModule
         return kind == StepKind.Benchmark ? all : new[] { all[0] };
     }
 
+    /// <summary>True when the 3D test could not open its window (remote desktop, GLFW blocked) — a setup problem, not a GPU fault.</summary>
+    public static bool IsWindowFailure(string? reason) =>
+        reason != null && (reason.Contains("Could not open the 3D window", StringComparison.OrdinalIgnoreCase) ||
+                           reason.Contains("Could not create a window", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>APIs that can run with no window, to try when the window could not open: the same API first (unless OpenGL), then DX12, DX11, Vulkan.</summary>
+    public static IReadOnlyList<string> WindowlessFallbacks(string api, bool windows)
+    {
+        var list = new List<string>();
+        if (api != GpuApis.OpenGL) list.Add(api);
+        if (windows) { list.Add(GpuApis.D3D12); list.Add(GpuApis.D3D11); }
+        list.Add(GpuApis.Vulkan);
+        return list.Distinct().ToList();
+    }
+
     private sealed class ApiRun
     {
         public string Api = "";
         public readonly List<GpuMessage> Scenes = new();
         public GpuMessage? Info, Pcie;
         public long VramErrors, VramChecked;
-        public bool Done, Hung, Unavailable;
+        public bool Done, Hung, Unavailable, WindowFailed, Windowless;
         public string? FailureReason;
     }
 
@@ -61,12 +76,34 @@ public sealed class GpuModule : ITestModule
         var runs = new List<ApiRun>();
         double total = Math.Max(5, ctx.DurationSeconds - 3 * apis.Count);
         var start = DateTime.Now;
+        bool windowless = false;
         for (int i = 0; i < apis.Count && !ctx.Token.IsCancellationRequested; i++)
         {
             // Split what's left evenly, so an API that is skipped quickly gives its time to the others.
             double left = Math.Max(5, total - (DateTime.Now - start).TotalSeconds);
             double seconds = Math.Max(5, left / (apis.Count - i));
-            var run = await RunApi(ctx, apis[i], seconds, i, apis.Count);
+            var run = await RunApi(ctx, apis[i], seconds, i, apis.Count, windowless);
+            if (run.WindowFailed && !ctx.Token.IsCancellationRequested)
+            {
+                // No window could be opened (remote desktop, screen share, blocked GLFW): still load the GPU, off-screen.
+                windowless = true;
+                ctx.Log("The 3D window could not open (" + run.FailureReason + "). Running the 3D test without a window instead.", Severity.Warning);
+                result.Info["3D window"] = "Could not open — ran without a window";
+                // Comparing every API: retry this one off-screen (OpenGL can't). Single API: try any API that can run off-screen.
+                var alts = multi ? (apis[i] == GpuApis.OpenGL ? new List<string>() : new List<string> { apis[i] })
+                                 : WindowlessFallbacks(apis[i], OperatingSystem.IsWindows());
+                run.Unavailable = multi;
+                foreach (var alt in alts)
+                {
+                    if (ctx.Token.IsCancellationRequested) break;
+                    var retry = await RunApi(ctx, alt, seconds, i, apis.Count, true);
+                    if (retry.FailureReason == null)
+                    {
+                        ctx.Log($"3D test ran without a window ({GpuApis.Display(alt)}) because no window could be opened.", Severity.Warning);
+                        run = retry; break;
+                    }
+                }
+            }
             runs.Add(run);
         }
 
@@ -95,7 +132,7 @@ public sealed class GpuModule : ITestModule
         }
 
         long vramErrors = runs.Sum(r => r.VramErrors), vramChecked = runs.Sum(r => r.VramChecked);
-        result.ErrorCount = (int)vramErrors + runs.Count(r => !r.Unavailable && r.FailureReason != null && !Analysis.MemoryShortage.Is(r.FailureReason));
+        result.ErrorCount = (int)vramErrors + runs.Count(r => !r.Unavailable && r.FailureReason != null && !Analysis.MemoryShortage.Is(r.FailureReason) && !IsWindowFailure(r.FailureReason));
         if (vramChecked > 0) result.Info["VRAM verified"] = $"{vramChecked / 1e9:0.0} GB, {vramErrors} errors";
 
         // Scores: per API, then the module score is the best API's (games use whichever runs best).
@@ -141,13 +178,13 @@ public sealed class GpuModule : ITestModule
         return result;
     }
 
-    private async Task<ApiRun> RunApi(StepContext ctx, string api, double seconds, int index, int count)
+    private async Task<ApiRun> RunApi(StepContext ctx, string api, double seconds, int index, int count, bool windowless = false)
     {
-        var run = new ApiRun { Api = api };
+        var run = new ApiRun { Api = api, Windowless = windowless };
         var s = ctx.Settings;
         // The internal render resolution is fixed so scores are comparable on every PC, whatever the window or monitor size.
         var args = string.Create(CultureInfo.InvariantCulture,
-            $"--api {api} --mode {(ctx.Kind == StepKind.Benchmark ? "bench" : "stress")} --duration {seconds:0.0} --width {InternalWidth} --height {InternalHeight}{(s.GpuFullscreen ? " --fullscreen" : "")}");
+            $"--api {api} --mode {(ctx.Kind == StepKind.Benchmark ? "bench" : "stress")} --duration {seconds:0.0} --width {InternalWidth} --height {InternalHeight}{(s.GpuFullscreen ? " --fullscreen" : "")}{(windowless ? " --headless" : "")}");
         var psi = LaunchFactory(args);
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
@@ -257,7 +294,12 @@ public sealed class GpuModule : ITestModule
         else if (!run.Done && !ctx.Token.IsCancellationRequested)
         {
             // Exit codes 2/3 before anything was drawn: this API isn't available here (no driver support) — not a crash.
-            if (!started && exitCode is 2 or 3)
+            if (!started && exitCode == 2 && IsWindowFailure(firstError))
+            {
+                run.WindowFailed = true;
+                run.FailureReason = $"The 3D test could not open a window for {apiName}: {firstError}";
+            }
+            else if (!started && exitCode is 2 or 3)
             {
                 run.Unavailable = true;
                 run.FailureReason = firstError ?? $"{apiName} could not start on this PC.";

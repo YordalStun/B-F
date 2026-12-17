@@ -72,7 +72,13 @@ public static class GpuProgram
                 window.Initialize();
             }
         }
-        catch (Exception ex) { Send(new GpuMessage { Type = "error", Message = "Could not create a window: " + ex.Message }); return 2; }
+        catch (Exception ex)
+        {
+            string why = ex.Message;
+            try { if (IsRemoteSession()) why += " This looks like a remote-desktop / screen-share session, which often has no usable OpenGL window."; } catch { }
+            Send(new GpuMessage { Type = "error", Message = "Could not open the 3D window: " + why });
+            return 2;
+        }
 
         string[] order = stress ? new[] { GpuScenes.Shading, GpuScenes.Compute, GpuScenes.Geometry, GpuScenes.Fill } : GpuScenes.Benchmark;
         try
@@ -242,6 +248,9 @@ public static class GpuProgram
     /// In the single-file exe, native DLLs are unpacked to a temp folder. Load GLFW from there up front so the
     /// windowing library always finds it (a loaded module is reused by name).
     /// </summary>
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    private static bool IsRemoteSession() => OperatingSystem.IsWindows() && GetSystemMetrics(0x1000) != 0; // SM_REMOTESESSION
+
     private static void PreloadGlfw()
     {
         var name = OperatingSystem.IsWindows() ? "glfw3.dll" : "libglfw.so.3";

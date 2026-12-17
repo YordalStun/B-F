@@ -271,6 +271,11 @@ public static class RunAnalyzer
                 case Component.Storage when errors > 0:
                     f.Add(new Finding { Severity = Severity.Critical, Component = Component.Storage, Title = "Drive returned corrupted data", Detail = "Data read back from the drive did not match what was written. Back up important files now. " + info });
                     break;
+                case Component.Gpu when failed != null && Gpu.GpuModule.IsWindowFailure(failed.FailureReason):
+                    f.Add(new Finding { Severity = Severity.Warning, Component = Component.Gpu, Title = "3D test could not open a window",
+                        Detail = "This is a setup problem, not a graphics-card fault: the GPU was never loaded. It usually happens over remote desktop / screen share, " +
+                                 "or when antivirus blocks the test. Run the test at the PC itself, or pick DirectX 11/12 or Vulkan (they can run without a window). " + failed.FailureReason });
+                    break;
                 case Component.Gpu when failed != null:
                     f.Add(new Finding { Severity = Severity.Critical, Component = Component.Gpu, Title = "3D test crashed / stopped responding", Detail = failed.FailureReason ?? "" });
                     break;

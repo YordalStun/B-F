@@ -1403,3 +1403,32 @@ public class OutOfMemoryTests
         Assert.Equal(99.9, d[KeyMetrics.RamCommitted]);
     }
 }
+
+public class GpuWindowFailureTests
+{
+    private const string Reason = "The 3D test could not start with OpenGL 4.3: Could not create a window: Couldn't find a suitable window platform. (GlfwPlatform - not applicable)";
+
+    [Fact]
+    public void Window_failure_is_not_a_gpu_crash()
+    {
+        var r = new RunResult { Status = RunStatus.CompletedWithErrors, StartTime = DateTime.Now.AddMinutes(-10) };
+        r.Steps.Add(new StepResult
+        {
+            Name = "GPU benchmark", Kind = StepKind.Benchmark, Components = { Component.Gpu }, Start = r.StartTime, Status = "Errors",
+            Modules = { new ModuleResult { Component = Component.Gpu, Kind = StepKind.Benchmark, Failed = true, FailureReason = Reason } },
+        });
+        RunAnalyzer.Analyze(r);
+        Assert.Contains(r.Findings, f => f.Title == "3D test could not open a window" && f.Severity == Severity.Warning);
+        Assert.DoesNotContain(r.Findings, f => f.Title.Contains("crashed"));
+        Assert.DoesNotContain(r.Recommendations, x => x.Title == "Stabilise the graphics card");
+    }
+
+    [Fact]
+    public void Windowless_fallbacks_skip_opengl()
+    {
+        Assert.True(BenchForge.Core.Gpu.GpuModule.IsWindowFailure(Reason));
+        Assert.Equal(new[] { "dx12", "dx11", "vulkan" }, BenchForge.Core.Gpu.GpuModule.WindowlessFallbacks("gl", true));
+        Assert.Equal(new[] { "dx11", "dx12", "vulkan" }, BenchForge.Core.Gpu.GpuModule.WindowlessFallbacks("dx11", true));
+        Assert.Equal(new[] { "vulkan" }, BenchForge.Core.Gpu.GpuModule.WindowlessFallbacks("gl", false));
+    }
+}
